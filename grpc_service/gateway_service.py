@@ -9,6 +9,7 @@ Created on Wed Apr 16 15:00:00 2025
 
 import grpc
 import uuid
+import time
 import asyncio
 from typing import Dict, Union, AsyncIterable
 from .utils import ConnectionPool
@@ -22,7 +23,8 @@ from . import schema_pb2 as pb2
 class GatewayService(GatewayServiceServicer):
     def __init__(self, 
                  address: str,
-                 gateway_id: str = None):
+                 gateway_id: str = None,
+                 heartbeat_timeout: int = 30):
         self.address = address
         self.gateway_id = gateway_id if gateway_id else f"gateway_{str(uuid.uuid4())}"
 
@@ -34,6 +36,12 @@ class GatewayService(GatewayServiceServicer):
 
         # stubs of nodes connected to this tool service
         self._connection_pool = ConnectionPool()
+        
+        # Heartbeat monitoring
+        self._heartbeat_monitor_task = None
+        self._last_heartbeats: Dict[str, float] = {} # Last heartbeat timestamps
+        self.heartbeat_timeout = heartbeat_timeout # heartbeat timeout in seconds
+        self.heartbeat_interval = heartbeat_timeout // 3 #interval time for heartbeat check
 
     async def _forward_agent_message(self, message: pb2.AgentMessage) -> AsyncIterable[pb2.AgentMessage]:
         """Route agent message to the receiver.
@@ -123,6 +131,7 @@ class GatewayService(GatewayServiceServicer):
             print(f"<GW>: Try to remove Node {node_id} but not found in registry.")
         else:
             del self._registry[node_id]
+            del self._last_heartbeats[node_id]
             await self._connection_pool.close_stub(node_info.address)
             print(f"<GW>: Node {node_id} removed from registry and connection closed.")
 
@@ -140,6 +149,11 @@ class GatewayService(GatewayServiceServicer):
         """消息路由主入口"""
         async for message in request_iterator:
             # route 响应流
+            # Update heartbeat timestamp for the sender
+            sender_id = message.sender_id
+            if sender_id and sender_id in self._registry:
+                self._last_heartbeats[sender_id] = time.time()
+                
             async for response in self._forward_agent_message(message):
                 yield response
                 # TODO: 这里目前只返回一个包
@@ -148,6 +162,11 @@ class GatewayService(GatewayServiceServicer):
     async def RouteToolCalling(self,
                                request: pb2.ToolRequest,
                                context: grpc.aio.ServicerContext) -> pb2.ToolResponse:
+        # Update heartbeat timestamp for the sender
+        sender_id = request.sender_id
+        if sender_id and sender_id in self._registry:
+            self._last_heartbeats[sender_id] = time.time()
+        
         response = await self._forward_tool_request(request)
         return response
 
@@ -156,6 +175,10 @@ class GatewayService(GatewayServiceServicer):
                             context: grpc.aio.ServicerContext) -> pb2.RegisterAgentResponse:
 
         self._registry[request.agent_id] = request
+        
+        # Initialize heartbeat timestamp
+        self._last_heartbeats[request.agent_id] = time.time()
+        
         await self._connection_pool.create_stub(request.address, AgentServiceStub)
         print(f"<GW>: Register {request.agent_id} (addr in {request.address})")
 
@@ -170,6 +193,10 @@ class GatewayService(GatewayServiceServicer):
                            request: pb2.ToolInfo,
                            context: grpc.aio.ServicerContext) -> pb2.RegisterToolResponse:
         self._registry[request.tool_id] = request
+        
+        # Initialize heartbeat timestamp
+        self._last_heartbeats[request.tool_id] = time.time()
+        
         await self._connection_pool.create_stub(request.address, ToolServiceStub)
         print(f"<GW>: Register {request.tool_id} (addr in {request.address})")
         return pb2.RegisterToolResponse(
@@ -187,6 +214,51 @@ class GatewayService(GatewayServiceServicer):
             peers=peers
         )
 
+
+    async def Heartbeat(self,
+                        request: pb2.HeartbeatRequest,
+                        context: grpc.aio.ServicerContext) -> pb2.HeartbeatResponse:
+        """Handle heartbeat requests from nodes."""
+        sender_id = request.sender_id
+        if sender_id not in self._registry:
+            return pb2.HeartbeatResponse(
+                success=False,
+                message=f"Node {sender_id} not registered"
+            )
+        
+        # Update heartbeat timestamp
+        self._last_heartbeats[sender_id] = time.time()
+        
+        return pb2.HeartbeatResponse(
+            success=True,
+            message="Heartbeat received"
+        )
+        
+    async def _monitor_heartbeats(self):
+        """Monitor heartbeats and disconnect timed-out nodes."""
+        while True:
+            try:
+                current_time = time.time()
+                nodes_to_disconnect = []
+                
+                # Check all registered nodes
+                for node_id, last_heartbeat in list(self._last_heartbeats.items()):
+                    if (current_time - last_heartbeat) > self.heartbeat_timeout:
+                        print(f"<GW>: Node {node_id} heartbeat timeout")
+                        nodes_to_disconnect.append(node_id)
+                
+                # Disconnect timed-out nodes
+                for node_id in nodes_to_disconnect:
+                    await self.deregister_node(node_id)
+                    
+                # sleep for a while before next check
+                await asyncio.sleep(self.heartbeat_interval)
+                
+            except Exception as e:
+                print(f"Error in heartbeat monitor: {e}")
+                await asyncio.sleep(5)
+
+
     async def start(self):
         self._server = grpc.aio.server()
         add_GatewayServiceServicer_to_server(self, self._server)
@@ -195,12 +267,23 @@ class GatewayService(GatewayServiceServicer):
         print(f"<{self.gateway_id}>: Gateway {self.gateway_id} started on {self.address}")
         asyncio.create_task(self._handle_server_termination())
 
+        # Start heartbeat monitor
+        self._heartbeat_monitor_task = asyncio.create_task(self._monitor_heartbeats())
+
         return self
 
     async def stop(self) -> None:
         """Stop the Gateway service gRPC server."""
+        # Cancel heartbeat monitor
+        if self._heartbeat_monitor_task and not self._heartbeat_monitor_task.done():
+            self._heartbeat_monitor_task.cancel()
+            try:
+                await self._heartbeat_monitor_task
+            except asyncio.CancelledError:
+                pass
+        
         if self._server:
-            await self._server.stop(grace=None)
+            await self._server.stop(grace=10.0)
             print(f"Gateway service at {self.address} stopped")
         # Close all connections in the pool
         await self._connection_pool.close_all()
